@@ -91,6 +91,15 @@ class Instances(unittest.TestCase):
         self.assertEqual(m.instance_names(fleet), {1, 45})
         self.assertEqual(m.instance_names({}), set())
 
+    def test_fleet_json_adb_port_wins_over_name(self):
+        fleet = {"groups": [{"group_name": "g1", "instances": [{"instance_name": "1", "adb_port": 6566}]},
+                            {"group_name": "g2", "instances": [{"instance_name": "2", "adb_port": 6521}]}]}
+        self.assertEqual(m.instance_names(fleet), {47, 2})
+        self.assertEqual(m.group_instances(fleet, "g1"), [47])
+        self.assertIsNone(m.group_instances(fleet, None))  # two groups: ambiguous
+        self.assertEqual(m.group_instances({"groups": fleet["groups"][:1]}, None), [47])
+        self.assertIsNone(m.group_instances({}, "g1"))
+
 
 class NixConf(unittest.TestCase):
     def test_root(self):
