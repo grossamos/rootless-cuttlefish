@@ -225,18 +225,32 @@ def default_flags(sub: str, args: Sequence[str], cfg: Config, env: Dict[str, str
 
 
 def instance_names(fleet: object) -> Set[int]:
-    """Every numeric "instance_name" anywhere in `cvd fleet` JSON."""
+    """Instance numbers anywhere in `cvd fleet` JSON: from "adb_port" (the real number, whatever
+    --instance_name says), else from a numeric "instance_name"."""
     found: Set[int] = set()
     if isinstance(fleet, dict):
+        name, port = fleet.get("instance_name"), fleet.get("adb_port")
+        if isinstance(port, int) and port >= ADB_BASE_PORT:
+            found.add(port - ADB_BASE_PORT + 1)
+        elif isinstance(name, str) and name.isdigit():
+            found.add(int(name))
         for k, v in fleet.items():
-            if k == "instance_name" and isinstance(v, str) and v.isdigit():
-                found.add(int(v))
-            else:
+            if k != "instance_name":
                 found |= instance_names(v)
     elif isinstance(fleet, list):
         for v in fleet:
             found |= instance_names(v)
     return found
+
+
+def group_instances(fleet: object, group: Optional[str]) -> Optional[List[int]]:
+    """Instance numbers of the named group (or of the only group); None if it cannot be determined."""
+    groups = [g for g in (fleet.get("groups") or []) if isinstance(g, dict)] if isinstance(fleet, dict) else []
+    if group:
+        groups = [g for g in groups if g.get("group_name") == group]
+    if len(groups) != 1:
+        return None
+    return sorted(instance_names(groups[0])) or None
 
 
 def parse_nix_conf_root(text: str) -> Optional[str]:
@@ -700,6 +714,8 @@ class Sandbox:
             problems.append("slirp4netns still alive")
         if hp and proc_start(hp):
             problems.append("holder %d still alive" % hp)
+        if not problems:  # nothing alive: drop the sockets, pid and lease files too
+            shutil.rmtree(cfg.run, ignore_errors=True)
         say("; ".join(problems) if problems else "sandbox is down; nothing left running")
         return not problems
 
@@ -721,14 +737,17 @@ class Sandbox:
             fds: Sequence[int] = (0, 1, 2), timeout: Optional[float] = None) -> int:
         return sandbox_run(self.sock, argv, env or self.env(), fds, timeout)
 
-    def fleet_instances(self) -> Set[int]:
+    def fleet(self) -> object:
         with tempfile.TemporaryFile() as out:
             rc = self.run([self.cfg.cvd, "fleet"], fds=(0, out.fileno(), 2), timeout=60)
             out.seek(0)
             try:
-                return instance_names(json.loads(out.read().decode() or "{}")) if rc == 0 else set()
+                return json.loads(out.read().decode() or "{}") if rc == 0 else {}
             except ValueError:
-                return set()
+                return {}
+
+    def fleet_instances(self) -> Set[int]:
+        return instance_names(self.fleet())
 
     def forward_adb(self, inst: Instance) -> None:
         """Forward 127.0.0.1:host_port on the host to the instance's adb port (idempotent)."""
@@ -891,6 +910,9 @@ def cmd_create(sb: Sandbox, sub: str, args: List[str]) -> int:
     sb.ensure()
     nums, base, count = requested_instances(args)
     extra: List[str] = []
+    if nums is None and base is None and sub == "start":
+        # `start` revives an existing group: keep its instance numbers, do not allocate new ones.
+        nums = group_instances(sb.fleet(), flag_value("group_name", args))
     if nums is None:
         if base is None:
             base = pick_base(count, cfg.base_instance, sb.fleet_instances(),
@@ -937,8 +959,11 @@ def cmd_stop_reset(sb: Sandbox, sub: str, args: List[str]) -> int:
 
 def cmd_rm(sb: Sandbox, args: List[str]) -> int:
     if sb.holder_pid() is None:
-        say("sandbox is not running; nothing to remove")
-        return 0
+        # `stop` takes the sandbox down but the groups' files stay in its /var/tmp: bring it back to remove them.
+        if not os.path.exists(os.path.join(sb.cfg.state, "vartmp", "cvd")):
+            say("nothing to remove")
+            return 0
+        sb.ensure()
     rc = sb.run([sb.cfg.cvd, *args])
     if rc == 0 and not sb.fleet_instances():
         say("no instance groups left: removing sandbox state (%s)" % os.path.join(sb.cfg.state, "vartmp"))
@@ -969,6 +994,10 @@ def main(argv: List[str]) -> int:
             leave_nix_chroot(cfg, argv)
 
     sb = Sandbox(cfg)
+    if any(a in ("--help", "-help", "-h", "--helpfull", "--helpxml", "--helpshort") for a in args):
+        # Help output must not pick instance numbers, tear the sandbox down or purge its state.
+        sb.ensure()
+        return sb.run([cfg.cvd, *argv])
     if sub == "rootless-shell":
         sb.ensure()
         return sb.run(args or [os.environ.get("SHELL", "/bin/sh")])
