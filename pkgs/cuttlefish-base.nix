@@ -15,8 +15,6 @@ stdenv.mkDerivation rec {
   dontConfigure = true;
   dontBuild = true;
   dontStrip = true;
-  # DT_RPATH (not RUNPATH) is transitive; the bundled crosvm/gfxstream libs need that
-  # (see NOTES.md). autoPatchelfHook uses --set-rpath; we re-force below.
   unpackPhase = "dpkg-deb -x $src .";
 
   installPhase = ''
@@ -26,7 +24,7 @@ stdenv.mkDerivation rec {
     runHook postInstall
   '';
 
-  # Keep tree layout identical to the .deb: $out/usr/lib/cuttlefish-common/bin/cvd
+  # DT_RPATH (not RUNPATH) is transitive, which the bundled crosvm/gfxstream libs need
   postFixup = ''
     for f in $(find $out -type f); do
       head -c4 "$f" | grep -q ELF || continue
