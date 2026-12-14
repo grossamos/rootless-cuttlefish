@@ -34,7 +34,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tupl
 
 SELF = os.path.realpath(__file__)
 ADB_BASE_PORT = 6520  # adb port of instance 1 inside the sandbox's network namespace
-MAX_INSTANCE = 5000
+MAX_INSTANCE = 63  # the per-instance /30 tap networks (gateway 4N-3) only fit in 192.168.9x.0/24 up to N=63
 SANDBOX_GATEWAY_BASE = 4  # per-instance /30 networks: gateway = 4 * N - 3
 FAKE_GROUPS = ("kvm", "cvdnetwork", "render")
 # Prefix of the nix store as the *wrapped* binaries see it.
@@ -103,7 +103,7 @@ class Config:
             qemu_libs=env.get("CVD_ROOTLESS_QEMU_LIBS", ""),
             state=os.path.abspath(state),
             nix_root=env.get("CVD_ROOTLESS_NIX_ROOT", ""),
-            base_instance=_env_int(env, "CVD_ROOTLESS_BASE_INSTANCE", 30 + uid % 1000),
+            base_instance=_env_int(env, "CVD_ROOTLESS_BASE_INSTANCE", (29 + uid % 1000) % MAX_INSTANCE + 1),
             cpus=_env_int(env, "CVD_ROOTLESS_CPUS", 4),
             memory_mb=_env_int(env, "CVD_ROOTLESS_MEMORY_MB", 4096),
             port_offset=_env_int(env, "CVD_ROOTLESS_HOST_PORT_OFFSET", 10000),
@@ -192,14 +192,13 @@ def requested_instances(args: Sequence[str]) -> Tuple[Optional[List[int]], Optio
 
 
 def pick_base(count: int, start: int, taken: Set[int], is_free: Callable[[Instance], bool]) -> int:
-    """First base >= start such that base..base+count-1 are unregistered and free."""
-    base = start
-    while base < MAX_INSTANCE:
+    """First base (>= start, wrapping to 1) such that base..base+count-1 <= MAX_INSTANCE are unregistered and free."""
+    last = MAX_INSTANCE - count + 1
+    for base in list(range(start, last + 1)) + list(range(1, min(start, last + 1))):
         nums = range(base, base + count)
         if not any(n in taken for n in nums) and all(is_free(Instance(n)) for n in nums):
             return base
-        base += 1
-    raise Fatal("no free instance numbers found")
+    raise Fatal("no free instance numbers found (valid range is 1..%d)" % MAX_INSTANCE)
 
 
 def default_flags(sub: str, args: Sequence[str], cfg: Config, env: Dict[str, str]) -> List[str]:
@@ -926,6 +925,9 @@ def cmd_create(sb: Sandbox, sub: str, args: List[str]) -> int:
                     raise Fatal("instance %d: vsock CID %d is already in use on this host (CIDs are "
                                 "host-global); pick another --base_instance_num" % (n, n + 2))
         nums = list(range(base, base + count))
+    bad = [n for n in nums if not 1 <= n <= MAX_INSTANCE]
+    if bad:
+        raise Fatal("instance number(s) %s out of range: networking supports 1..%d" % (bad, MAX_INSTANCE))
     instances = [Instance(n) for n in nums]
     for inst in instances:
         sb.run([sys.executable, "-I", SELF, "__inst-net", str(inst.num)])
