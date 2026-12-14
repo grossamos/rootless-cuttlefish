@@ -16,6 +16,9 @@
           meta.mainProgram = "cvd";
         } ''
         install -Dm755 ${./cvd-rootless} $out/libexec/cvd-rootless
+        cp -r ${./cvd_rootless} $out/libexec/cvd_rootless
+        chmod -R u+w $out/libexec
+        find $out/libexec -name __pycache__ -prune -exec rm -rf {} +
         substituteInPlace $out/libexec/cvd-rootless \
           --replace-fail '#!/usr/bin/env python3' '#!${python}/bin/python3'
         makeWrapper $out/libexec/cvd-rootless $out/bin/cvd \

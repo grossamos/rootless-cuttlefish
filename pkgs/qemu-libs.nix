@@ -31,7 +31,6 @@ stdenv.mkDerivation {
     mkdir -p $out/stage
     ${lib.concatMapStringsSep "\n" (f: "dpkg-deb -x ${f} $out/stage") fetched}
     mkdir -p $out/lib
-    # flatten: libs + pulseaudio/ private dir (libpulsecommon) via relative symlinks
     cp -a $out/stage/usr/lib/x86_64-linux-gnu/. $out/lib/
     rm -rf $out/stage
   '';
