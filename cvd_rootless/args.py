@@ -1,24 +1,25 @@
 from __future__ import annotations
 
-from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, List, Optional, Sequence, Set, Tuple
 
 from .config import ADB_BASE_PORT, MAX_INSTANCE, Config, Fatal, Instance
 
 
+def _forms(name: str) -> List[str]:
+    return ["--" + name, "-" + name]
+
+
 def has_flag(name: str, args: Sequence[str]) -> bool:
-    for a in args:
-        for dash in ("--", "-"):
-            if a in (dash + name, dash + "no" + name) or a.startswith(dash + name + "="):
-                return True
-    return False
+    forms = _forms(name) + _forms("no" + name)
+    return any(a in forms or any(a.startswith(f + "=") for f in forms) for a in args)
 
 
 def flag_value(name: str, args: Sequence[str]) -> Optional[str]:
     for i, a in enumerate(args):
-        for dash in ("--", "-"):
-            if a.startswith(dash + name + "="):
-                return a[len(dash + name) + 1:]
-            if a == dash + name and i + 1 < len(args) and not args[i + 1].startswith("-"):
+        for f in _forms(name):
+            if a.startswith(f + "="):
+                return a[len(f) + 1:]
+            if a == f and i + 1 < len(args) and not args[i + 1].startswith("-"):
                 return args[i + 1]
     return None
 
@@ -52,14 +53,14 @@ def pick_base(count: int, start: int, taken: Set[int], is_free: Callable[[Instan
     raise Fatal("no free instance numbers found (valid range is 1..%d)" % MAX_INSTANCE)
 
 
-def default_flags(sub: str, args: Sequence[str], cfg: Config, env: Dict[str, str]) -> List[str]:
+def default_flags(sub: str, args: Sequence[str], cfg: Config, host_path: str, product_path: str) -> List[str]:
     if not cfg.defaults:
         return []
     extra: List[str] = []
     if sub == "create":
-        for flag, var in (("host_path", "ANDROID_HOST_OUT"), ("product_path", "ANDROID_PRODUCT_OUT")):
-            if flag_value(flag, args) is None and env.get(var):
-                extra.append("--%s=%s" % (flag, env[var]))
+        for flag, value in (("host_path", host_path), ("product_path", product_path)):
+            if value and flag_value(flag, args) is None:
+                extra.append("--%s=%s" % (flag, value))
     for name, value in (
         ("vm_manager", "qemu_cli"),
         ("gpu_mode", "guest_swiftshader"),

@@ -19,7 +19,7 @@ def main(argv: List[str]) -> int:
         run_holder(cfg)
         return 0
     if sub == "__inst-net":
-        setup_instance_net(Instance(int(args[0])))
+        setup_instance_net([Instance(int(n)) for n in args])
         return 0
     if sub == "__reap":
         return reap_sandbox(int(args[0]))

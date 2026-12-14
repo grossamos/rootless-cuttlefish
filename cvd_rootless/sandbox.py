@@ -14,14 +14,30 @@ from typing import Dict, List, Optional, Sequence, Set
 
 from .args import instance_names
 from .config import SELF, Config, Fatal, Instance, say
-from .execproxy import sandbox_run
-from .procs import netns_of, port_busy, proc_start, run_tool, wait_for
+from .execproxy import Unreachable, sandbox_run
+from .procs import netns_of, port_busy, proc_start, require_tool, run_tool, wait_for
+
+
+def slirp_call(sock_path: str, req: dict) -> dict:
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(sock_path)
+        s.sendall(json.dumps(req).encode())
+        buf = b""
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                raise Fatal("slirp4netns closed its API socket without a complete reply")
+            buf += chunk
+            try:
+                return json.loads(buf.decode())
+            except ValueError:
+                continue
 
 
 class Sandbox:
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        self.sock = os.path.join(cfg.run, "exec.sock")
+        self.sock = cfg.exec_sock
         self.is_root = os.geteuid() == 0  # already (fake) root: no new userns needed, or possible
 
     def holder_pid(self) -> Optional[int]:
@@ -39,7 +55,7 @@ class Sandbox:
             with open(os.path.join(self.cfg.run, "slirp.pid")) as f:
                 pid = int(f.read())
             with open("/proc/%d/cmdline" % pid, "rb") as f:
-                return pid if os.path.join(self.cfg.run, "slirp.sock").encode() in f.read() else None
+                return pid if self.cfg.slirp_sock.encode() in f.read() else None
         except (OSError, ValueError):
             return None
 
@@ -51,8 +67,7 @@ class Sandbox:
         if not os.access(cfg.cvd, os.X_OK):
             raise Fatal("real cvd not found at %s (check CVD_ROOTLESS_CFBASE)" % cfg.cvd)
         for tool in ("unshare", "setsid", "mount", "ip", "slirp4netns"):
-            if not shutil.which(tool):
-                raise Fatal("required tool not found on PATH: %s" % tool)
+            require_tool(tool)
         if run_tool("unshare", *self._unshare_flags(), "true", check=False).returncode != 0:
             raise Fatal(
                 "cannot create an unprivileged user+mount+net namespace. Check: "
@@ -72,9 +87,11 @@ class Sandbox:
         return ["-mn"] if self.is_root else ["-Urmn"]
 
     def ensure(self) -> None:
+        if self.holder_pid() is not None:
+            return
         self.check_prereqs()
         os.makedirs(self.cfg.logs, exist_ok=True)
-        with open(os.path.join(self.cfg.state, "lock"), "w") as lock:
+        with open(self.cfg.lock, "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if self.holder_pid() is None:
                 self._start()
@@ -87,18 +104,18 @@ class Sandbox:
         if stale:
             with contextlib.suppress(OSError):
                 os.kill(stale, signal.SIGTERM)
-        for d in (cfg.run, os.path.join(cfg.state, "tmp"), os.path.join(cfg.state, "etc")):
+        for d in (cfg.run, cfg.tmp, cfg.etc):
             shutil.rmtree(d, ignore_errors=True)
-        for d in (cfg.run, cfg.logs, os.path.join(cfg.state, "tmp"), os.path.join(cfg.state, "vartmp")):
+        for d in (cfg.run, cfg.logs, cfg.tmp, cfg.vartmp):
             os.makedirs(d, exist_ok=True)
         say("starting rootless sandbox (state: %s)" % cfg.state)
         env = dict(os.environ, CVD_ROOTLESS_HOME=cfg.state)
-        holder_log = open(os.path.join(cfg.logs, "holder.log"), "wb")
-        holder = subprocess.Popen(
-            ["unshare", *self._unshare_flags(), sys.executable, "-I", SELF, "__holder"],
-            stdin=subprocess.DEVNULL, stdout=holder_log, stderr=subprocess.STDOUT,
-            start_new_session=True, env=env, cwd=cfg.state,
-        )
+        with open(os.path.join(cfg.logs, "holder.log"), "wb") as holder_log:
+            holder = subprocess.Popen(
+                ["unshare", *self._unshare_flags(), sys.executable, "-I", SELF, "__holder"],
+                stdin=subprocess.DEVNULL, stdout=holder_log, stderr=subprocess.STDOUT,
+                start_new_session=True, env=env, cwd=cfg.state,
+            )
         host_ns = netns_of(os.getpid())
         wait_for(lambda: holder.poll() is not None or netns_of(holder.pid) not in (None, host_ns), 5)
         if holder.poll() is not None:
@@ -106,11 +123,12 @@ class Sandbox:
         slirp_cmd = ["slirp4netns", "--configure", "--mtu=65520", "--disable-host-loopback"]
         if not self.is_root:
             slirp_cmd.append("--userns-path=/proc/%d/ns/user" % holder.pid)
-        slirp_cmd += ["--api-socket", os.path.join(cfg.run, "slirp.sock"), str(holder.pid), "tap0"]
-        slirp = subprocess.Popen(
-            slirp_cmd, stdin=subprocess.DEVNULL, start_new_session=True,
-            stdout=open(os.path.join(cfg.logs, "slirp4netns.log"), "wb"), stderr=subprocess.STDOUT,
-        )
+        slirp_cmd += ["--api-socket", cfg.slirp_sock, str(holder.pid), "tap0"]
+        with open(os.path.join(cfg.logs, "slirp4netns.log"), "wb") as slirp_log:
+            slirp = subprocess.Popen(
+                slirp_cmd, stdin=subprocess.DEVNULL, start_new_session=True,
+                stdout=slirp_log, stderr=subprocess.STDOUT,
+            )
         with open(os.path.join(cfg.run, "slirp.pid"), "w") as f:
             f.write("%d\n" % slirp.pid)
 
@@ -136,8 +154,9 @@ class Sandbox:
         hp = self.holder_pid()
         left = 0
         if hp:
-            left = self.run([sys.executable, "-I", SELF, "__reap", str(hp)], timeout=30)
-            if left >= 125:  # exec server unreachable: the holder is already dying
+            try:
+                left = self.run([sys.executable, "-I", SELF, "__reap", str(hp)], timeout=30)
+            except Unreachable:  # the holder is already dying
                 left = 0
         slirp = self._slirp_pid()
         for pid in (slirp, hp):
@@ -149,8 +168,8 @@ class Sandbox:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(os.path.join(cfg.run, name))
         if purge:
-            for d in ("vartmp", "tmp"):
-                shutil.rmtree(os.path.join(cfg.state, d), ignore_errors=True)
+            for d in (cfg.vartmp, cfg.tmp):
+                shutil.rmtree(d, ignore_errors=True)
         problems = []
         if left:
             problems.append("%d process(es) still alive in the sandbox" % left)
@@ -180,41 +199,33 @@ class Sandbox:
             fds: Sequence[int] = (0, 1, 2), timeout: Optional[float] = None) -> int:
         return sandbox_run(self.sock, argv, env or self.env(), fds, timeout)
 
-    def fleet(self) -> object:
+    def fleet(self) -> Optional[object]:
+        """The `cvd fleet` JSON, or None when it cannot be read (never mistake that for "no groups")."""
         with tempfile.TemporaryFile() as out:
             rc = self.run([self.cfg.cvd, "fleet"], fds=(0, out.fileno(), 2), timeout=60)
             out.seek(0)
             try:
-                return json.loads(out.read().decode() or "{}") if rc == 0 else {}
+                return json.loads(out.read().decode() or "{}") if rc == 0 else None
             except ValueError:
-                return {}
+                return None
 
-    def fleet_instances(self) -> Set[int]:
-        return instance_names(self.fleet())
+    def fleet_instances(self) -> Optional[Set[int]]:
+        fleet = self.fleet()
+        return None if fleet is None else instance_names(fleet)
 
-    def forward_adb(self, inst: Instance) -> None:
-        hp = inst.host_port(self.cfg.port_offset)
-        sock_path = os.path.join(self.cfg.run, "slirp.sock")
-
-        def call(req: dict) -> dict:
-            with socket.socket(socket.AF_UNIX) as s:
-                s.connect(sock_path)
-                s.sendall(json.dumps(req).encode())
-                buf = b""
-                while True:
-                    buf += s.recv(65536)
-                    try:
-                        return json.loads(buf.decode())
-                    except ValueError:
-                        continue
-
-        entries = call({"execute": "list_hostfwd"}).get("return", {}).get("entries", [])
-        if any(e.get("host_port") == hp and e.get("guest_port") == inst.adb_port for e in entries):
-            return
-        if port_busy(hp):
-            raise Fatal("host port %d (adb forward for instance %d) is in use; choose another instance number"
-                        % (hp, inst.num))
-        out = call({"execute": "add_hostfwd", "arguments": {
-            "proto": "tcp", "host_addr": "127.0.0.1", "host_port": hp, "guest_port": inst.adb_port}})
-        if "error" in out:
-            say("warning: adb port forward for instance %d: %s" % (inst.num, out["error"]))
+    def forward_adb(self, instances: Sequence[Instance]) -> None:
+        sock = self.cfg.slirp_sock
+        listing = slirp_call(sock, {"execute": "list_hostfwd"})
+        entries = listing.get("return", listing).get("entries", [])
+        have = {(e.get("host_port"), e.get("guest_port")) for e in entries}
+        for inst in instances:
+            hp = inst.host_port(self.cfg.port_offset)
+            if (hp, inst.adb_port) in have:
+                continue
+            if port_busy(hp):
+                raise Fatal("host port %d (adb forward for instance %d) is in use; choose another instance number"
+                            % (hp, inst.num))
+            out = slirp_call(sock, {"execute": "add_hostfwd", "arguments": {
+                "proto": "tcp", "host_addr": "127.0.0.1", "host_port": hp, "guest_port": inst.adb_port}})
+            if "error" in out:
+                say("warning: adb port forward for instance %d: %s" % (inst.num, out["error"]))

@@ -3,14 +3,13 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import shutil
 import signal
 import socket
 import struct
 import subprocess
 import threading
 import time
-from typing import Dict, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
 
 from .config import Fatal, say
 
@@ -28,18 +27,25 @@ def _read_exact(c: socket.socket, n: int) -> bytes:
     return buf
 
 
+class Unreachable(Fatal):
+    pass
+
+
 def _serve_one(c: socket.socket, setsid: str) -> None:
+    fds: List[int] = []
     try:
         head, fds, _, _ = socket.recv_fds(c, 8, 3)
         head += _read_exact(c, 8 - len(head))
         req = json.loads(_read_exact(c, struct.unpack("<Q", head)[0]))
+        if len(fds) != 3:
+            raise ValueError("expected 3 file descriptors, got %d" % len(fds))
         argv = list(req["argv"])
-        if len(fds) == 3 and os.isatty(fds[0]):
+        if os.isatty(fds[0]):
             argv = [setsid, "-c"] + argv  # tty becomes the controlling terminal
         try:
             proc = subprocess.Popen(
                 argv, stdin=fds[0], stdout=fds[1], stderr=fds[2], cwd=req["cwd"], env=req["env"],
-                start_new_session=not argv[0] == setsid,
+                start_new_session=argv[0] != setsid,
             )
         except OSError as e:
             os.write(fds[2], ("cvd-rootless: cannot run %s: %s\n" % (req["argv"][0], e)).encode())
@@ -48,6 +54,7 @@ def _serve_one(c: socket.socket, setsid: str) -> None:
         finally:
             for fd in fds:
                 os.close(fd)
+            fds = []
         done = threading.Event()
 
         def forward() -> None:
@@ -73,15 +80,14 @@ def _serve_one(c: socket.socket, setsid: str) -> None:
     except (EOFError, OSError, ValueError, KeyError) as e:
         say("exec request failed: %s" % e)
     finally:
+        for fd in fds:
+            os.close(fd)
         with contextlib.suppress(OSError):
             c.shutdown(socket.SHUT_RDWR)
         c.close()
 
 
-def serve_exec(path: str) -> None:
-    setsid = shutil.which("setsid")
-    if not setsid:
-        raise Fatal("required tool not found on PATH: setsid")
+def serve_exec(path: str, setsid: str) -> None:
     with contextlib.suppress(FileNotFoundError):
         os.unlink(path)
     srv = socket.socket(socket.AF_UNIX)
@@ -97,13 +103,13 @@ def sandbox_run(
     sock_path: str, argv: Sequence[str], env: Dict[str, str],
     fds: Sequence[int] = (0, 1, 2), timeout: Optional[float] = None,
 ) -> int:
-    """Run argv in the sandbox with our stdio and cwd; returns its exit status (125: unreachable)."""
+    """Run argv in the sandbox with our stdio and cwd; returns its exit status. Raises Unreachable."""
     c = socket.socket(socket.AF_UNIX)
     try:
         c.connect(sock_path)
     except OSError as e:
-        say("cannot reach the sandbox (%s): %s" % (sock_path, e))
-        return 125
+        c.close()
+        raise Unreachable("cannot reach the sandbox (%s): %s" % (sock_path, e))
     payload = json.dumps({"argv": list(argv), "env": env, "cwd": os.getcwd()}).encode()
     socket.send_fds(c, [struct.pack("<Q", len(payload))], list(fds))
     c.sendall(payload)
@@ -131,4 +137,7 @@ def sandbox_run(
         for s, h in old.items():
             signal.signal(s, h)
         c.close()
-    return int(buf.strip()[1:]) if buf.startswith(b"R") and buf.strip()[1:].isdigit() else 125
+    status = buf.strip()[1:]
+    if not (buf.startswith(b"R") and status.isdigit()):
+        raise Unreachable("the sandbox closed the connection without an exit status")
+    return int(status)
