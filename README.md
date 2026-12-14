@@ -1,4 +1,4 @@
-# rootless-cuttlefish
+# Rootless Cuttlefish
 
 Run Android Cuttlefish's real `cvd` without root.
 
@@ -21,10 +21,7 @@ export CVD_ROOTLESS_CFBASE=/path/to/extracted/cuttlefish-base-deb
 ./cvd-rootless stop
 ```
 
-The nix package also handles hosts whose nix store is a chroot store (`store = local?root=...`).
-
-Every `cvd` subcommand works as usual. A free instance number and sensible launch flags
-(`--cpus`, `--memory_mb`, ...) are filled in unless you pass your own.
+Every `cvd` subcommand works as usual. A free instance number and sensible launch flags (`--cpus`, `--memory_mb`, ...) are filled in unless you pass your own.
 
 ## Additional options
 
@@ -40,5 +37,3 @@ Environment variables:
 - `CVD_ROOTLESS_HOST_PORT_OFFSET`: host adb port offset (default 10000)
 - `CVD_ROOTLESS_QEMU_LIBS`: extra qemu libs
 - `CVD_ROOTLESS_NIX_ROOT`: directory containing `nix/store`, for chroot-store hosts where the launcher cannot detect it
-
-Tests: `python3 -m unittest`
