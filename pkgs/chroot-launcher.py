@@ -9,7 +9,7 @@ import sys
 
 STORE = "/nix/store"
 ME = os.path.realpath(__file__)
-CORE = os.environ.get("CVD_ROOTLESS_CORE", "")
+CORE = os.environ.get("CVD_LAUNCHER_CORE", "")
 PYTHON = os.environ.get("CVD_LAUNCHER_PYTHON") or sys.executable
 FORWARD = ("CVD_ROOTLESS_", "ANDROID_", "XDG_")
 
@@ -37,7 +37,10 @@ def physical_root():
 def state_dir():
     if os.environ.get("CVD_ROOTLESS_HOME"):
         return os.environ["CVD_ROOTLESS_HOME"]
-    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.environ.get("HOME", ""), ".local", "state")
+    home = os.environ.get("HOME")
+    base = os.environ.get("XDG_STATE_HOME") or (os.path.join(home, ".local", "state") if home else "")
+    if not base:
+        sys.exit("cvd-launcher: HOME is not set; set CVD_ROOTLESS_HOME to the sandbox state directory")
     return os.path.join(base, "cvd-rootless")
 
 
@@ -51,6 +54,7 @@ def leave_chroot(root, argv):
            if k.startswith(FORWARD) or k in ("HOME", "USER", "TERM", "LANG", "LC_ALL")}
     env["PATH"] = os.environ.get("PATH", "") + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     env["CVD_LAUNCHER_PYTHON"] = PYTHON
+    env["CVD_LAUNCHER_CORE"] = CORE
     env["CVD_ROOTLESS_NIX_ROOT"] = root
     cmd = ["systemd-run", "--user", "--pty" if os.isatty(0) else "--pipe", "--wait", "--collect", "--quiet",
            "-p", "WorkingDirectory=" + os.getcwd(), "-p", "KillMode=process", "-p", "SendSIGKILL=no"]
@@ -70,7 +74,8 @@ def build_view(root, view, argv):
     def sh(*cmd):
         return subprocess.run(cmd).returncode == 0
 
-    sh("mount", "--bind", view, view)  # the new root must be a mount point
+    if not sh("mount", "--bind", view, view):  # the new root must be a mount point
+        sys.exit("cvd-launcher: cannot bind-mount %s onto itself" % view)
     for name in sorted(os.listdir("/")):
         src, dst = "/" + name, view + "/" + name
         if os.path.islink(src):
@@ -79,7 +84,8 @@ def build_view(root, view, argv):
             os.symlink(os.readlink(src), dst)
         elif os.path.isdir(src):
             os.makedirs(dst, exist_ok=True)
-            sh("mount", "--rbind", src, dst) or sh("mount", "--bind", src, dst)
+            if not (sh("mount", "--rbind", src, dst) or sh("mount", "--bind", src, dst)):
+                print("cvd-launcher: warning: cannot bind %s into the view; it will be empty" % src, file=sys.stderr)
     os.makedirs(view + "/nix", exist_ok=True)
     if not sh("mount", "--rbind", root + "/nix", view + "/nix"):
         sys.exit("cvd-launcher: cannot bind %s/nix" % root)

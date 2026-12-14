@@ -39,5 +39,6 @@ Environment variables:
 - `CVD_ROOTLESS_BASE_INSTANCE`: first instance number to try
 - `CVD_ROOTLESS_HOST_PORT_OFFSET`: host adb port offset (default 10000)
 - `CVD_ROOTLESS_QEMU_LIBS`: extra qemu libs
+- `CVD_ROOTLESS_NIX_ROOT`: directory containing `nix/store`, for chroot-store hosts where the launcher cannot detect it
 
 Tests: `python3 -m unittest`

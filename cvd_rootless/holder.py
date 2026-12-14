@@ -7,9 +7,13 @@ import signal
 import subprocess
 import sys
 
+from typing import Iterable
+
 from .config import FAKE_GROUPS, Config, Instance, say
 from .execproxy import serve_exec
-from .procs import netns_members, netns_of, proc_start, run_tool, wait_for
+from .procs import iface_exists, netns_members, netns_of, proc_start, require_tool, run_tool, wait_for
+
+BRIDGES = {"cvd-ebr": 98, "cvd-wbr": 96}  # name -> third octet of its /24
 
 # The launcher gates qemu_cli on cuttlefish-common's capability_query.py; this stands in for it.
 CAPABILITY_QUERY = """#!%s
@@ -24,7 +28,8 @@ else:
 
 def _setup_network(cfg: Config) -> None:
     run_tool("ip", "link", "set", "lo", "up")
-    for name, addr in (("cvd-ebr", "192.168.98.1/24"), ("cvd-wbr", "192.168.96.1/24")):
+    for name, octet in BRIDGES.items():
+        addr = "192.168.%d.1/24" % octet
         run_tool("ip", "link", "add", name, "type", "bridge")
         run_tool("ip", "link", "set", "dev", name, "type", "bridge", "forward_delay", "0", "stp_state", "0")
         run_tool("ip", "addr", "add", addr, "broadcast", "+", "dev", name)
@@ -39,21 +44,21 @@ def _setup_network(cfg: Config) -> None:
         if p.returncode != 0:
             say("warning: nft masquerade setup failed: %s" % p.stderr.strip())
     if shutil.which("dnsmasq"):
-        for iface, addr, dhcp in (("cvd-ebr", "192.168.98.1", "192.168.98.10,192.168.98.200"),
-                                  ("cvd-wbr", "192.168.96.1", "192.168.96.10,192.168.96.200")):
+        for iface, octet in BRIDGES.items():
+            net = "192.168.%d" % octet
             # -d: setgroups is denied in this userns, so dnsmasq cannot drop privileges
-            subprocess.Popen(
-                ["dnsmasq", "-d", "--port=0", "--strict-order", "--except-interface=lo", "--interface=" + iface,
-                 "--listen-address=" + addr, "--bind-interfaces", "--dhcp-range=" + dhcp,
-                 "--dhcp-option=option:dns-server,8.8.8.8", "--conf-file=",
-                 "--pid-file=%s/dnsmasq-%s.pid" % (cfg.run, iface),
-                 "--dhcp-leasefile=%s/dnsmasq-%s.leases" % (cfg.run, iface), "--dhcp-no-override"],
-                stdin=subprocess.DEVNULL, stdout=open("%s/dnsmasq-%s.log" % (cfg.logs, iface), "wb"),
-                stderr=subprocess.STDOUT)
+            with open("%s/dnsmasq-%s.log" % (cfg.logs, iface), "wb") as log:
+                subprocess.Popen(
+                    ["dnsmasq", "-d", "--port=0", "--strict-order", "--except-interface=lo", "--interface=" + iface,
+                     "--listen-address=%s.1" % net, "--bind-interfaces", "--dhcp-range=%s.10,%s.200" % (net, net),
+                     "--dhcp-option=option:dns-server,8.8.8.8", "--conf-file=",
+                     "--pid-file=%s/dnsmasq-%s.pid" % (cfg.run, iface),
+                     "--dhcp-leasefile=%s/dnsmasq-%s.leases" % (cfg.run, iface), "--dhcp-no-override"],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
 
 
 def _setup_mounts(cfg: Config) -> None:
-    state_etc = os.path.join(cfg.state, "etc")
+    state_etc = cfg.etc
     os.makedirs(state_etc, exist_ok=True)
     # Map kvm/cvdnetwork/render to gid 0 (our only mapped gid) so cvd's InGroup() passes and
     # chown(..., "cvdnetwork") is a no-op; /dev/kvm still works through the kept real group.
@@ -80,8 +85,8 @@ def _setup_mounts(cfg: Config) -> None:
         os.makedirs(os.path.dirname(resolv), exist_ok=True)
         with open(resolv, "w") as f:
             f.write("nameserver 10.0.2.3\n")
-    run_tool("mount", "--bind", os.path.join(cfg.state, "tmp"), "/tmp")
-    run_tool("mount", "--bind", os.path.join(cfg.state, "vartmp"), "/var/tmp")
+    run_tool("mount", "--bind", cfg.tmp, "/tmp")
+    run_tool("mount", "--bind", cfg.vartmp, "/var/tmp")
     overlay = os.path.join(cfg.state, "overlay-usr-lib")
     query = os.path.join(overlay, "cuttlefish-common/bin/capability_query.py")
     os.makedirs(os.path.dirname(query), exist_ok=True)
@@ -92,51 +97,48 @@ def _setup_mounts(cfg: Config) -> None:
 
 
 def run_holder(cfg: Config) -> None:
+    setsid = require_tool("setsid")
     os.makedirs(cfg.run, exist_ok=True)
     _setup_network(cfg)
     _setup_mounts(cfg)
-
-    def has_tap0() -> bool:
-        with open("/proc/net/dev") as f:
-            return "tap0:" in f.read()
-
-    if not wait_for(has_tap0, 20):
+    if not wait_for(lambda: iface_exists("tap0"), 20):
         say("warning: slirp4netns never attached tap0 (no outbound network)")
     with open(os.path.join(cfg.run, "holder.id"), "w") as f:
         f.write("%d %s\n" % (os.getpid(), proc_start(os.getpid())))
     open(os.path.join(cfg.run, "ready"), "w").close()
-    serve_exec(os.path.join(cfg.run, "exec.sock"))
+    serve_exec(cfg.exec_sock, setsid)
 
 
-def setup_instance_net(inst: Instance) -> None:
-    def exists(dev: str) -> bool:
-        with open("/proc/net/dev") as f:
-            return any(ln.split(":")[0].strip() == dev for ln in f if ":" in ln)
-
+def setup_instance_net(instances: Iterable[Instance]) -> None:
     def tap(dev: str, master: str = "", addr: str = "") -> None:
-        if not exists(dev):
+        if not iface_exists(dev):
             run_tool("ip", "tuntap", "add", "dev", dev, "mode", "tap", "vnet_hdr")
         run_tool("ip", "link", "set", "dev", dev, "up")
         if master:
             run_tool("ip", "link", "set", dev, "master", master)
-        if addr and addr.split("/")[0] + "/" not in run_tool("ip", "-4", "-o", "addr", "show", "dev", dev).stdout:
-            run_tool("ip", "addr", "add", addr, "broadcast", "+", "dev", dev)
+        if addr:
+            run_tool("ip", "addr", "replace", addr, "broadcast", "+", "dev", dev)
 
-    gw = inst.gateway
-    tap("cvd-etap-" + inst.tag, master="cvd-ebr")
-    tap("cvd-wtap-" + inst.tag, master="cvd-wbr")
-    tap("cvd-mtap-" + inst.tag, addr="192.168.97.%d/30" % gw)
-    tap("cvd-wifiap-" + inst.tag, addr="192.168.94.%d/30" % gw)
+    for inst in instances:
+        tap("cvd-etap-" + inst.tag, master="cvd-ebr")
+        tap("cvd-wtap-" + inst.tag, master="cvd-wbr")
+        tap("cvd-mtap-" + inst.tag, addr="192.168.97.%d/30" % inst.gateway)
+        tap("cvd-wifiap-" + inst.tag, addr="192.168.94.%d/30" % inst.gateway)
 
 
 def reap_sandbox(holder: int) -> int:
+    """TERM everything else in the holder's netns, KILL what is left after 3s; returns the survivor count."""
     ns = netns_of(holder)
     if ns is None:
         return 0
     skip = (os.getpid(), holder)
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+
+    def kill(sig: int) -> None:
         for pid in netns_members(ns, skip):
             with contextlib.suppress(OSError):
                 os.kill(pid, sig)
-        wait_for(lambda: not netns_members(ns, skip), 3)
-    return min(len(netns_members(ns, skip)), 100)
+
+    kill(signal.SIGTERM)
+    if not wait_for(lambda: not netns_members(ns, skip), 3):
+        kill(signal.SIGKILL)
+    return len(netns_members(ns, skip))

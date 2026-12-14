@@ -3,12 +3,13 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import shutil
 import socket
 import subprocess
 import time
-from typing import Callable, Iterable, List, Optional
+from typing import Callable, Iterable, Iterator, List, Optional, Set
 
-from .config import Fatal, Instance
+from .config import Fatal
 
 
 def proc_start(pid: int) -> Optional[str]:
@@ -27,10 +28,29 @@ def netns_of(pid: int) -> Optional[str]:
         return None
 
 
+def iter_pids() -> Iterator[int]:
+    return (int(n) for n in os.listdir("/proc") if n.isdigit())
+
+
 def netns_members(ns: str, exclude: Iterable[int]) -> List[int]:
     skip = set(exclude)
-    return [int(n) for n in os.listdir("/proc")
-            if n.isdigit() and int(n) not in skip and netns_of(int(n)) == ns]
+    return [pid for pid in iter_pids() if pid not in skip and netns_of(pid) == ns]
+
+
+def iface_exists(dev: str) -> bool:
+    # /sys/class/net shows the netns sysfs was mounted in, so ask the kernel for the current one
+    try:
+        socket.if_nametoindex(dev)
+    except OSError:
+        return False
+    return True
+
+
+def require_tool(name: str) -> str:
+    path = shutil.which(name)
+    if not path:
+        raise Fatal("required tool not found on PATH: %s" % name)
+    return path
 
 
 def wait_for(cond: Callable[[], object], timeout: float, interval: float = 0.05) -> bool:
@@ -43,16 +63,14 @@ def wait_for(cond: Callable[[], object], timeout: float, interval: float = 0.05)
         time.sleep(interval)
 
 
-def cid_in_use(inst: Instance) -> bool:
+def used_cids() -> Set[int]:
     # vsock CIDs are host-global, so look at every process, not just our sandbox.
-    pat = re.compile(rb"guest-cid=%d(\x00|,|$)" % inst.cid)
-    for name in os.listdir("/proc"):
-        if name.isdigit():
-            with contextlib.suppress(OSError):
-                with open("/proc/%s/cmdline" % name, "rb") as f:
-                    if pat.search(f.read()):
-                        return True
-    return False
+    cids: Set[int] = set()
+    for pid in iter_pids():
+        with contextlib.suppress(OSError):
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                cids.update(int(c) for c in re.findall(rb"guest-cid=(\d+)", f.read()))
+    return cids
 
 
 def port_busy(port: int) -> bool:
@@ -69,7 +87,8 @@ def run_tool(*argv: str, check: bool = True, stdin: Optional[str] = None) -> "su
     try:
         p = subprocess.run(list(argv), input=stdin, capture_output=True, text=True)
     except FileNotFoundError:
-        raise Fatal("required tool not found on PATH: %s" % argv[0])
+        require_tool(argv[0])
+        raise
     if check and p.returncode != 0:
         raise Fatal("%s failed: %s" % (" ".join(argv), (p.stderr or p.stdout).strip()))
     return p

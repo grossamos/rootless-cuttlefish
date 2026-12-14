@@ -23,10 +23,8 @@ def say(msg: str) -> None:
 
 def _env_int(env: Dict[str, str], name: str, default: int) -> int:
     raw = env.get(name)
-    if raw in (None, ""):
-        return default
     try:
-        return int(raw)  # type: ignore[arg-type]
+        return int(raw) if raw else default
     except ValueError:
         raise Fatal("%s must be an integer, got %r" % (name, raw))
 
@@ -84,6 +82,30 @@ class Config:
     @property
     def logs(self) -> str:
         return os.path.join(self.state, "logs")
+
+    @property
+    def exec_sock(self) -> str:
+        return os.path.join(self.run, "exec.sock")
+
+    @property
+    def slirp_sock(self) -> str:
+        return os.path.join(self.run, "slirp.sock")
+
+    @property
+    def tmp(self) -> str:
+        return os.path.join(self.state, "tmp")
+
+    @property
+    def vartmp(self) -> str:
+        return os.path.join(self.state, "vartmp")
+
+    @property
+    def etc(self) -> str:
+        return os.path.join(self.state, "etc")
+
+    @property
+    def lock(self) -> str:
+        return os.path.join(self.state, "lock")
 
     @property
     def cfbin(self) -> str:
