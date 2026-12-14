@@ -77,12 +77,13 @@ class Instances(unittest.TestCase):
         free = lambda i: i.num not in (31, 33)  # noqa: E731
         self.assertEqual(m.pick_base(1, 30, set(), free), 30)
         self.assertEqual(m.pick_base(1, 31, set(), free), 32)
+        self.assertEqual(m.pick_base(1, 63, {63}, free), 1)  # wraps below start
         self.assertEqual(m.pick_base(2, 30, {31}, free), 34)  # 30,31 taken; 31..; 32,33 busy
         with self.assertRaises(m.Fatal):
             m.pick_base(1, 30, set(), lambda i: False)
 
     def test_default_base_from_uid(self):
-        self.assertEqual(cfg().base_instance, 30 + os.getuid() % 1000)
+        self.assertEqual(cfg().base_instance, (29 + m.host_uid() % 1000) % 63 + 1)
         self.assertEqual(cfg(CVD_ROOTLESS_BASE_INSTANCE="77").base_instance, 77)
 
     def test_fleet_json(self):

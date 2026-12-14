@@ -16,7 +16,7 @@ Use `path:` refs (a git ref copies the tree; that breaks on chroot-style stores)
 from `PATH`: unshare setsid mount ip slirp4netns, optionally dnsmasq nft adb; the host libc must match
 the unpatched .deb).
 
-`create`/`start` pick a free instance number (`30 + uid % 1000` upward, skipping registered
+`create`/`start` pick a free instance number (a uid-derived number in 1..63 upward (wrapping), skipping registered
 instances, busy vsock CIDs and ports) unless `--base_instance_num`/`--instance_nums` is given, and add
 `--vm_manager=qemu_cli --gpu_mode=guest_swiftshader --enable_sandbox=false
 --report_anonymous_usage_stats=n --cpus=4 --memory_mb=4096` unless you passed them (for `create`,
