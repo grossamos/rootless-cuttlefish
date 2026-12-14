@@ -1,0 +1,990 @@
+#!/usr/bin/env python3
+"""cvd-rootless: run Android Cuttlefish's real `cvd` without root.
+
+Every stock cvd subcommand is passed through. The real cvd runs inside a
+persistent per-user sandbox (the "holder": unprivileged user+mount+net
+namespaces with bridges, NAT, DHCP, slirp4netns, fake kvm/cvdnetwork groups and a
+private /var/tmp) that is started on demand. Later invocations may live in other
+namespaces, so the holder doubles as an exec server on a unix socket.
+
+Extra subcommand: `rootless-shell [cmd...]`. `stop` (no args), `reset` and `rm`
+(last group) tear the sandbox down.
+
+Configuration comes from the environment only (see README.md). Python >= 3.9,
+standard library only; external tools are looked up on PATH.
+"""
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+SELF = os.path.realpath(__file__)
+ADB_BASE_PORT = 6520  # adb port of instance 1 inside the sandbox's network namespace
+MAX_INSTANCE = 5000
+SANDBOX_GATEWAY_BASE = 4  # per-instance /30 networks: gateway = 4 * N - 3
+FAKE_GROUPS = ("kvm", "cvdnetwork", "render")
+# Prefix of the nix store as the *wrapped* binaries see it.
+NIX_STORE = "/nix/store"
+
+
+class Fatal(Exception):
+    """A user-facing error: printed as `cvd-rootless: error: ...`, exit status 1."""
+
+
+def say(msg: str) -> None:
+    print("cvd-rootless: %s" % msg, file=sys.stderr)
+
+
+# ============================================================ configuration ====
+
+
+def _env_int(env: Dict[str, str], name: str, default: int) -> int:
+    raw = env.get(name)
+    if raw in (None, ""):
+        return default
+    try:
+        return int(raw)  # type: ignore[arg-type]
+    except ValueError:
+        raise Fatal("%s must be an integer, got %r" % (name, raw))
+
+
+def host_uid() -> int:
+    """Our uid as the host sees it (inside a fake-root user namespace os.getuid() is 0)."""
+    uid = os.getuid()
+    with contextlib.suppress(OSError, ValueError):
+        with open("/proc/self/uid_map") as f:
+            for line in f:
+                inside, outside, count = (int(x) for x in line.split())
+                if inside <= uid < inside + count:
+                    return outside + uid - inside
+    return uid
+
+
+@dataclasses.dataclass(frozen=True)
+class Config:
+    cfbase: str  # extracted cuttlefish-base .deb root (contains usr/lib/cuttlefish-common/bin/cvd)
+    qemu_libs: str  # colon separated dirs with host-glibc libs for the bundled qemu (libpulse...)
+    state: str  # persistent sandbox state dir
+    nix_root: str  # physical root of a chroot-style nix store ("" = none/auto-detect)
+    base_instance: int  # first instance number tried when none is given
+    cpus: int
+    memory_mb: int
+    port_offset: int  # host adb forward port = adb port in the sandbox + this
+    defaults: bool  # inject the default launch flags
+
+    @classmethod
+    def from_env(cls, env: Optional[Dict[str, str]] = None) -> "Config":
+        env = dict(os.environ if env is None else env)
+        state = env.get("CVD_ROOTLESS_HOME")
+        if not state:
+            base = env.get("XDG_STATE_HOME") or (
+                os.path.join(env["HOME"], ".local", "state") if env.get("HOME") else ""
+            )
+            if not base:
+                raise Fatal("HOME is not set; set CVD_ROOTLESS_HOME to the sandbox state directory")
+            state = os.path.join(base, "cvd-rootless")
+        uid = host_uid()
+        return cls(
+            cfbase=env.get("CVD_ROOTLESS_CFBASE", ""),
+            qemu_libs=env.get("CVD_ROOTLESS_QEMU_LIBS", ""),
+            state=os.path.abspath(state),
+            nix_root=env.get("CVD_ROOTLESS_NIX_ROOT", ""),
+            base_instance=_env_int(env, "CVD_ROOTLESS_BASE_INSTANCE", 30 + uid % 1000),
+            cpus=_env_int(env, "CVD_ROOTLESS_CPUS", 4),
+            memory_mb=_env_int(env, "CVD_ROOTLESS_MEMORY_MB", 4096),
+            port_offset=_env_int(env, "CVD_ROOTLESS_HOST_PORT_OFFSET", 10000),
+            defaults=env.get("CVD_ROOTLESS_NO_DEFAULTS", "0") != "1",
+        )
+
+    @property
+    def run(self) -> str:
+        return os.path.join(self.state, "run")
+
+    @property
+    def logs(self) -> str:
+        return os.path.join(self.state, "logs")
+
+    @property
+    def cfbin(self) -> str:
+        return os.path.join(self.cfbase, "usr/lib/cuttlefish-common/bin")
+
+    @property
+    def cvd(self) -> str:
+        return os.path.join(self.cfbin, "cvd")
+
+
+@dataclasses.dataclass(frozen=True)
+class Instance:
+    """One Cuttlefish instance and the network identifiers derived from its number."""
+
+    num: int
+
+    @property
+    def cid(self) -> int:  # vsock guest CID (host-global!)
+        return self.num + 2
+
+    @property
+    def adb_port(self) -> int:  # inside the sandbox
+        return ADB_BASE_PORT + self.num - 1
+
+    def host_port(self, offset: int) -> int:  # forwarded to 127.0.0.1 on the host
+        return self.adb_port + offset
+
+    @property
+    def tag(self) -> str:
+        return "%02d" % self.num
+
+    @property
+    def gateway(self) -> int:  # last octet of the host side of the /30 tap networks
+        return SANDBOX_GATEWAY_BASE * self.num - 3
+
+
+# ====================================================== pure argument logic ====
+
+
+def has_flag(name: str, args: Sequence[str]) -> bool:
+    """True if args carries --name, --name=..., --noname (also single dash)."""
+    for a in args:
+        for dash in ("--", "-"):
+            if a in (dash + name, dash + "no" + name) or a.startswith(dash + name + "="):
+                return True
+    return False
+
+
+def flag_value(name: str, args: Sequence[str]) -> Optional[str]:
+    """Value of --name=V or --name V (also single dash), None if absent."""
+    for i, a in enumerate(args):
+        for dash in ("--", "-"):
+            if a.startswith(dash + name + "="):
+                return a[len(dash + name) + 1:]
+            if a == dash + name and i + 1 < len(args) and not args[i + 1].startswith("-"):
+                return args[i + 1]
+    return None
+
+
+def requested_instances(args: Sequence[str]) -> Tuple[Optional[List[int]], Optional[int], int]:
+    """(explicit instance_nums, explicit base_instance_num, num_instances) from launch args."""
+    nums = flag_value("instance_nums", args)
+    base = flag_value("base_instance_num", args)
+    count = flag_value("num_instances", args)
+    try:
+        return (
+            [int(x) for x in nums.split(",") if x] if nums else None,
+            int(base) if base else None,
+            int(count) if count and int(count) > 0 else 1,
+        )
+    except ValueError as e:
+        raise Fatal("bad instance number in arguments: %s" % e)
+
+
+def pick_base(count: int, start: int, taken: Set[int], is_free: Callable[[Instance], bool]) -> int:
+    """First base >= start such that base..base+count-1 are unregistered and free."""
+    base = start
+    while base < MAX_INSTANCE:
+        nums = range(base, base + count)
+        if not any(n in taken for n in nums) and all(is_free(Instance(n)) for n in nums):
+            return base
+        base += 1
+    raise Fatal("no free instance numbers found")
+
+
+def default_flags(sub: str, args: Sequence[str], cfg: Config, env: Dict[str, str]) -> List[str]:
+    """Launch flags to add in front of the user's: only those the user did not pass."""
+    if not cfg.defaults:
+        return []
+    extra: List[str] = []
+    if sub == "create":
+        for flag, var in (("host_path", "ANDROID_HOST_OUT"), ("product_path", "ANDROID_PRODUCT_OUT")):
+            if flag_value(flag, args) is None and env.get(var):
+                extra.append("--%s=%s" % (flag, env[var]))
+    for name, value in (
+        ("vm_manager", "qemu_cli"),
+        ("gpu_mode", "guest_swiftshader"),
+        ("enable_sandbox", "false"),
+        ("report_anonymous_usage_stats", "n"),
+        ("cpus", cfg.cpus),
+        ("memory_mb", cfg.memory_mb),
+    ):
+        if not has_flag(name, args):
+            extra.append("--%s=%s" % (name, value))
+    return extra
+
+
+def instance_names(fleet: object) -> Set[int]:
+    """Every numeric "instance_name" anywhere in `cvd fleet` JSON."""
+    found: Set[int] = set()
+    if isinstance(fleet, dict):
+        for k, v in fleet.items():
+            if k == "instance_name" and isinstance(v, str) and v.isdigit():
+                found.add(int(v))
+            else:
+                found |= instance_names(v)
+    elif isinstance(fleet, list):
+        for v in fleet:
+            found |= instance_names(v)
+    return found
+
+
+def parse_nix_conf_root(text: str) -> Optional[str]:
+    """`store = local?root=/dir` (or NIX_CONFIG text) -> /dir."""
+    m = re.search(r"^\s*store\s*=\s*[^\n]*?root=([^&;\s]+)", text, re.M)
+    return m.group(1) if m else None
+
+
+# ================================================================ process utils ====
+
+
+def proc_start(pid: int) -> Optional[str]:
+    """Start time (field 22 of /proc/PID/stat) of a live, non-zombie process, else None."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            rest = f.read().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+    return None if rest[0] in ("Z", "X") else rest[19]
+
+
+def netns_of(pid: int) -> Optional[str]:
+    try:
+        return os.readlink("/proc/%d/ns/net" % pid)
+    except OSError:
+        return None
+
+
+def netns_members(ns: str, exclude: Iterable[int]) -> List[int]:
+    skip = set(exclude)
+    out = []
+    for name in os.listdir("/proc"):
+        if name.isdigit() and int(name) not in skip and netns_of(int(name)) == ns:
+            out.append(int(name))
+    return out
+
+
+def wait_for(cond: Callable[[], object], timeout: float, interval: float = 0.05) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        if cond():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+
+
+def cid_in_use(inst: Instance) -> bool:
+    """Is a qemu with this vsock CID running anywhere on the host?"""
+    pat = re.compile(rb"guest-cid=%d(\x00|,|$)" % inst.cid)
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            with contextlib.suppress(OSError):
+                with open("/proc/%s/cmdline" % name, "rb") as f:
+                    if pat.search(f.read()):
+                        return True
+    return False
+
+
+def port_busy(port: int) -> bool:
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return True
+    return False
+
+
+def run_tool(*argv: str, check: bool = True, stdin: Optional[str] = None) -> "subprocess.CompletedProcess[str]":
+    try:
+        p = subprocess.run(list(argv), input=stdin, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise Fatal("required tool not found on PATH: %s" % argv[0])
+    if check and p.returncode != 0:
+        raise Fatal("%s failed: %s" % (" ".join(argv), (p.stderr or p.stdout).strip()))
+    return p
+
+
+# =========================================================== chroot-store support ====
+# On a host with a chroot-style nix store (`store = local?root=/dir`, no /nix) the
+# patched cuttlefish ELFs and every nix-built tool need /nix. Two steps, both only
+# when the wrapped paths are nix store paths:
+#   1. `nix run` runs us in a userns chroot where creating another userns fails:
+#      re-run ourselves through the user's systemd manager (outside that chroot).
+#   2. There /nix does not exist: build a private root (every top-level dir of /
+#      bound in, the physical store root bound on /nix), chroot into it, re-run.
+
+
+def uses_nix_store(cfg: Config) -> bool:
+    return cfg.cfbase.startswith(NIX_STORE + "/") or sys.executable.startswith(NIX_STORE + "/")
+
+
+def physical_nix_root(cfg: Config) -> Optional[str]:
+    """The directory that contains nix/store: configured, from our own path, or from nix.conf."""
+    if cfg.nix_root:
+        return cfg.nix_root
+    if NIX_STORE + "/" in SELF and not SELF.startswith(NIX_STORE + "/"):
+        return SELF.split(NIX_STORE + "/")[0].rstrip("/")
+    sources = [os.environ.get("NIX_CONFIG", "")]
+    for path in (
+        os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.environ.get("HOME", "/nonexistent"), ".config"), "nix/nix.conf"),
+        "/etc/nix/nix.conf",
+    ):
+        with contextlib.suppress(OSError):
+            with open(path) as f:
+                sources.append(f.read())
+    for text in sources:
+        root = parse_nix_conf_root(text)
+        if root:
+            return root
+    return None
+
+
+def can_make_userns() -> bool:
+    return run_tool("unshare", "-Ur", "true", check=False).returncode == 0
+
+
+def leave_nix_chroot(cfg: Config, argv: Sequence[str]) -> None:
+    """exec: run this script again, outside nix's private chroot, via systemd-run --user."""
+    root = physical_nix_root(cfg)
+    if not (root and os.path.isdir(os.path.join(root, "nix/store")) and shutil.which("systemd-run")):
+        return  # nothing we can do; the prerequisite check explains what is missing
+    env = {
+        k: v for k, v in os.environ.items()
+        if k.startswith(("CVD_ROOTLESS_", "ANDROID_", "XDG_")) or k in ("HOME", "USER", "TERM", "LANG", "LC_ALL")
+    }
+    # Keep the nix tools first; the host dirs make `env python3` and `unshare` resolvable outside.
+    env["PATH"] = os.environ.get("PATH", "") + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    env.update(CVD_ROOTLESS_ESCAPED="1", CVD_ROOTLESS_NIX_ROOT=root, CVD_ROOTLESS_PYTHON=sys.executable)
+    cmd = [
+        "systemd-run", "--user", "--pty" if os.isatty(0) else "--pipe", "--wait", "--collect", "--quiet",
+        "-p", "WorkingDirectory=" + os.getcwd(), "-p", "KillMode=process", "-p", "SendSIGKILL=no",
+    ]
+    cmd += ["--setenv=%s=%s" % kv for kv in env.items()]
+    cmd += ["--", "/usr/bin/env", "python3", root + SELF, *argv]
+    os.execvp(cmd[0], cmd)
+
+
+def enter_nix_view(cfg: Config, argv: Sequence[str]) -> None:
+    """exec: new userns+mountns with /nix visible, then chroot and re-run this script there."""
+    root = physical_nix_root(cfg)
+    if not (root and os.path.isdir(os.path.join(root, "nix/store"))):
+        raise Fatal(
+            "%s is not visible and the physical store root was not found; "
+            "set CVD_ROOTLESS_NIX_ROOT=<dir containing nix/store>" % NIX_STORE
+        )
+    if not SELF.startswith(os.path.join(root, "nix/store") + "/"):
+        raise Fatal("%s is not inside %s/nix/store" % (SELF, root))
+    view = os.path.join(cfg.state, "nixroot")
+    os.makedirs(view, exist_ok=True)
+    python = os.environ.get("CVD_ROOTLESS_PYTHON") or sys.executable
+    os.environ["CVD_ROOTLESS_OLDPWD"] = os.getcwd()
+    cmd = ["unshare", "-Urm", sys.executable, "-I", SELF, "__nix-view", root, os.path.realpath(view),
+           python, SELF[len(root):], *argv]
+    try:
+        os.execvp(cmd[0], cmd)
+    except FileNotFoundError:
+        raise Fatal("required tool not found on PATH: unshare")
+
+
+def build_nix_view(root: str, view: str, python: str, script: str, argv: Sequence[str]) -> None:
+    """Runs as fake root in the new namespaces of enter_nix_view: bind everything, chroot, exec."""
+    run_tool("mount", "--bind", view, view)  # the new root must be a mount point (unshare -m later)
+    for name in sorted(os.listdir("/")):
+        src, dst = "/" + name, view + "/" + name
+        if os.path.islink(src):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(dst)
+            os.symlink(os.readlink(src), dst)
+        elif os.path.isdir(src):
+            os.makedirs(dst, exist_ok=True)
+            if run_tool("mount", "--rbind", src, dst, check=False).returncode != 0 and \
+                    run_tool("mount", "--bind", src, dst, check=False).returncode != 0:
+                say("warning: cannot bind %s" % src)
+    os.makedirs(view + "/nix", exist_ok=True)
+    run_tool("mount", "--rbind", root + "/nix", view + "/nix")
+    cwd = os.environ.pop("CVD_ROOTLESS_OLDPWD", "/")
+    os.chroot(view)
+    os.chdir(cwd)
+    os.execv(python, [python, "-I", script, *argv])
+
+
+# ===================================================================== exec proxy ====
+# Protocol: client sends an 8-byte little-endian length plus fds 0,1,2 (SCM_RIGHTS),
+# then a JSON {argv, env, cwd}; later single bytes are signal numbers to forward.
+# The server answers "R<exit status>\n".
+
+
+def _read_exact(c: socket.socket, n: int) -> bytes:
+    buf = b""
+    while len(buf) < n:
+        chunk = c.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("short read")
+        buf += chunk
+    return buf
+
+
+def _serve_one(c: socket.socket, setsid: str) -> None:
+    try:
+        head, fds, _, _ = socket.recv_fds(c, 8, 3)
+        head += _read_exact(c, 8 - len(head))
+        req = json.loads(_read_exact(c, struct.unpack("<Q", head)[0]))
+        argv = list(req["argv"])
+        if len(fds) == 3 and os.isatty(fds[0]):
+            argv = [setsid, "-c"] + argv  # become session leader with the tty as controlling terminal
+        try:
+            proc = subprocess.Popen(
+                argv, stdin=fds[0], stdout=fds[1], stderr=fds[2], cwd=req["cwd"], env=req["env"],
+                start_new_session=not argv[0] == setsid,
+            )
+        except OSError as e:
+            os.write(fds[2], ("cvd-rootless: cannot run %s: %s\n" % (req["argv"][0], e)).encode())
+            c.sendall(b"R127\n")
+            return
+        finally:
+            for fd in fds:
+                os.close(fd)
+        done = threading.Event()
+
+        def forward() -> None:
+            while not done.is_set():
+                try:
+                    data = c.recv(16)
+                except OSError:
+                    data = b""
+                if not data:  # client went away: hang the command up
+                    if not done.is_set():
+                        with contextlib.suppress(OSError):
+                            os.killpg(proc.pid, signal.SIGHUP)
+                    return
+                for sig in data:
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc.pid, sig)
+
+        threading.Thread(target=forward, daemon=True).start()
+        rc = proc.wait()
+        done.set()
+        with contextlib.suppress(OSError):
+            c.sendall(b"R%d\n" % (rc if rc >= 0 else 128 - rc))
+    except (EOFError, OSError, ValueError, KeyError) as e:
+        say("exec request failed: %s" % e)
+    finally:
+        with contextlib.suppress(OSError):
+            c.shutdown(socket.SHUT_RDWR)
+        c.close()
+
+
+def serve_exec(path: str) -> None:
+    setsid = shutil.which("setsid")
+    if not setsid:
+        raise Fatal("required tool not found on PATH: setsid")
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(path)
+    os.chmod(path, 0o600)
+    srv.listen(64)
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=_serve_one, args=(conn, setsid), daemon=True).start()
+
+
+def sandbox_run(
+    sock_path: str, argv: Sequence[str], env: Dict[str, str],
+    fds: Sequence[int] = (0, 1, 2), timeout: Optional[float] = None,
+) -> int:
+    """Run argv in the sandbox with our stdio, cwd and `env`; return its exit status (125: unreachable)."""
+    c = socket.socket(socket.AF_UNIX)
+    try:
+        c.connect(sock_path)
+    except OSError as e:
+        say("cannot reach the sandbox (%s): %s" % (sock_path, e))
+        return 125
+    payload = json.dumps({"argv": list(argv), "env": env, "cwd": os.getcwd()}).encode()
+    socket.send_fds(c, [struct.pack("<Q", len(payload))], list(fds))
+    c.sendall(payload)
+    old = {
+        s: signal.signal(s, lambda n, _f: c.send(bytes([n])))
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+    }
+    deadline = None if timeout is None else time.monotonic() + timeout
+    buf = b""
+    try:
+        while not buf.endswith(b"\n"):
+            c.settimeout(None if deadline is None else max(0.0, deadline - time.monotonic()))
+            try:
+                data = c.recv(4096)
+            except InterruptedError:
+                continue
+            except socket.timeout:
+                c.send(bytes([signal.SIGKILL]))
+                deadline = None
+                continue
+            if not data:
+                break
+            buf += data
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+        c.close()
+    return int(buf.strip()[1:]) if buf.startswith(b"R") and buf.strip()[1:].isdigit() else 125
+
+
+# ======================================================================= sandbox ====
+
+CAPABILITY_QUERY = """#!%s
+import sys
+CAPS = {"capability_check", "qemu_cli", "vsock"}
+if len(sys.argv) == 1:
+    print("\\n".join(sorted(CAPS)))
+else:
+    sys.exit(len(set(sys.argv[1:]) - CAPS))
+"""
+
+
+class Sandbox:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.sock = os.path.join(cfg.run, "exec.sock")
+        self.is_root = os.geteuid() == 0  # already (fake) root: no new user namespace needed or possible
+
+    # ---- liveness
+    def holder_pid(self) -> Optional[int]:
+        try:
+            with open(os.path.join(self.cfg.run, "holder.id")) as f:
+                pid, start = f.read().split()
+        except (OSError, ValueError):
+            return None
+        if proc_start(int(pid)) != start or not os.path.exists(os.path.join(self.cfg.run, "ready")):
+            return None
+        return int(pid)
+
+    def _slirp_pid(self) -> Optional[int]:
+        try:
+            with open(os.path.join(self.cfg.run, "slirp.pid")) as f:
+                pid = int(f.read())
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                return pid if os.path.join(self.cfg.run, "slirp.sock").encode() in f.read() else None
+        except (OSError, ValueError):
+            return None
+
+    # ---- prerequisites
+    def check_prereqs(self) -> None:
+        cfg = self.cfg
+        if not cfg.cfbase:
+            raise Fatal("CVD_ROOTLESS_CFBASE is not set: point it at the extracted cuttlefish-base .deb "
+                        "(the directory that contains usr/lib/cuttlefish-common/bin/cvd)")
+        if not os.access(cfg.cvd, os.X_OK):
+            raise Fatal("real cvd not found at %s (check CVD_ROOTLESS_CFBASE)" % cfg.cvd)
+        if cfg.cfbase.startswith(NIX_STORE + "/") and not os.path.isdir(NIX_STORE):
+            raise Fatal("%s is not visible" % NIX_STORE)
+        for tool in ("unshare", "setsid", "mount", "ip", "slirp4netns"):
+            if not shutil.which(tool):
+                raise Fatal("required tool not found on PATH: %s" % tool)
+        flags = self._unshare_flags()
+        if run_tool("unshare", *flags, "true", check=False).returncode != 0:
+            raise Fatal(
+                "cannot create an unprivileged user+mount+net namespace. Check: "
+                "sysctl kernel.unprivileged_userns_clone=1 (Debian/Ubuntu), user.max_user_namespaces > 0, "
+                "kernel.apparmor_restrict_unprivileged_userns=0 (Ubuntu 23.10+), and that no seccomp "
+                "filter (some containers) blocks unshare(2)."
+            )
+        if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+            say("warning: no read/write access to /dev/kvm (join the 'kvm' group): x86 guests will not "
+                "work; arm64 guests run under qemu TCG, slowly")
+        if not shutil.which("dnsmasq"):
+            say("warning: dnsmasq not found: guests get no DHCP on the cvd-ebr/cvd-wbr bridges")
+        if not shutil.which("nft"):
+            say("warning: nft not found: guests have no outbound NAT")
+
+    def _unshare_flags(self) -> List[str]:
+        return ["-mn"] if self.is_root else ["-Urmn"]
+
+    # ---- lifecycle
+    def ensure(self) -> None:
+        self.check_prereqs()
+        os.makedirs(self.cfg.logs, exist_ok=True)
+        with open(os.path.join(self.cfg.state, "lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if self.holder_pid() is None:
+                self._start()
+        if self.holder_pid() is None:
+            raise Fatal("sandbox is not running")
+
+    def _start(self) -> None:
+        cfg = self.cfg
+        stale = self._slirp_pid()
+        if stale:
+            with contextlib.suppress(OSError):
+                os.kill(stale, signal.SIGTERM)
+        for d in (cfg.run, os.path.join(cfg.state, "tmp"), os.path.join(cfg.state, "etc")):
+            shutil.rmtree(d, ignore_errors=True)
+        for d in (cfg.run, cfg.logs, os.path.join(cfg.state, "tmp"), os.path.join(cfg.state, "vartmp")):
+            os.makedirs(d, exist_ok=True)
+        say("starting rootless sandbox (state: %s)" % cfg.state)
+        env = dict(os.environ, CVD_ROOTLESS_HOME=cfg.state)
+        holder_log = open(os.path.join(cfg.logs, "holder.log"), "wb")
+        holder = subprocess.Popen(
+            ["unshare", *self._unshare_flags(), sys.executable, "-I", SELF, "__holder"],
+            stdin=subprocess.DEVNULL, stdout=holder_log, stderr=subprocess.STDOUT,
+            start_new_session=True, env=env, cwd=cfg.state,
+        )
+        host_ns = netns_of(os.getpid())
+        wait_for(lambda: holder.poll() is not None or netns_of(holder.pid) not in (None, host_ns), 5)
+        if holder.poll() is not None:
+            raise Fatal("sandbox failed to start:\n%s" % self._log("holder.log"))
+        slirp_cmd = ["slirp4netns", "--configure", "--mtu=65520", "--disable-host-loopback"]
+        if not self.is_root:
+            slirp_cmd.append("--userns-path=/proc/%d/ns/user" % holder.pid)
+        slirp_cmd += ["--api-socket", os.path.join(cfg.run, "slirp.sock"), str(holder.pid), "tap0"]
+        slirp = subprocess.Popen(
+            slirp_cmd, stdin=subprocess.DEVNULL, start_new_session=True,
+            stdout=open(os.path.join(cfg.logs, "slirp4netns.log"), "wb"), stderr=subprocess.STDOUT,
+        )
+        with open(os.path.join(cfg.run, "slirp.pid"), "w") as f:
+            f.write("%d\n" % slirp.pid)
+
+        def up(path: str) -> bool:
+            return os.path.exists(os.path.join(cfg.run, path))
+
+        for what, name, timeout in (("setup", "ready", 30), ("exec server", "exec.sock", 10), ("slirp4netns", "slirp.sock", 10)):
+            if not wait_for(lambda: up(name) or holder.poll() is not None or slirp.poll() is not None, timeout):
+                raise Fatal("sandbox %s timed out (see %s)" % (what, cfg.logs))
+            if not up(name):
+                raise Fatal("sandbox died during %s:\n%s%s" % (
+                    what, self._log("holder.log"), self._log("slirp4netns.log")))
+
+    def _log(self, name: str) -> str:
+        with contextlib.suppress(OSError):
+            with open(os.path.join(self.cfg.logs, name)) as f:
+                return f.read()
+        return ""
+
+    def teardown(self, purge: bool = False) -> bool:
+        """Kill everything in the sandbox, then slirp4netns and the holder. True if nothing is left."""
+        cfg = self.cfg
+        hp = self.holder_pid()
+        left = 0
+        if hp:
+            left = self.run([sys.executable, "-I", SELF, "__reap", str(hp)], timeout=30)
+            if left >= 125:  # exec server unreachable: the holder is already dying
+                left = 0
+        slirp = self._slirp_pid()
+        for pid in (slirp, hp):
+            if pid:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL if pid == hp else signal.SIGTERM)
+        wait_for(lambda: not any(p and proc_start(p) for p in (slirp, hp)), 3)
+        for name in ("ready", "holder.id"):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(os.path.join(cfg.run, name))
+        if purge:
+            for d in ("vartmp", "tmp"):
+                shutil.rmtree(os.path.join(cfg.state, d), ignore_errors=True)
+        problems = []
+        if left:
+            problems.append("%d process(es) still alive in the sandbox" % left)
+        if self._slirp_pid():
+            problems.append("slirp4netns still alive")
+        if hp and proc_start(hp):
+            problems.append("holder %d still alive" % hp)
+        say("; ".join(problems) if problems else "sandbox is down; nothing left running")
+        return not problems
+
+    # ---- running things inside
+    def env(self, host_out: str = "", product_out: str = "") -> Dict[str, str]:
+        cfg = self.cfg
+        env = {k: v for k, v in os.environ.items() if k not in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")}
+        env["PATH"] = cfg.cfbin + ":" + env.get("PATH", "")
+        libs = [p for p in (cfg.qemu_libs, env.get("LD_LIBRARY_PATH", "")) if p]
+        env["LD_LIBRARY_PATH"] = ":".join(libs)
+        env["USER"] = env["LOGNAME"] = "root"
+        if host_out:
+            env["ANDROID_HOST_OUT"] = env["ANDROID_SOONG_HOST_OUT"] = host_out
+        if product_out:
+            env["ANDROID_PRODUCT_OUT"] = product_out
+        return env
+
+    def run(self, argv: Sequence[str], env: Optional[Dict[str, str]] = None,
+            fds: Sequence[int] = (0, 1, 2), timeout: Optional[float] = None) -> int:
+        return sandbox_run(self.sock, argv, env or self.env(), fds, timeout)
+
+    def fleet_instances(self) -> Set[int]:
+        with tempfile.TemporaryFile() as out:
+            rc = self.run([self.cfg.cvd, "fleet"], fds=(0, out.fileno(), 2), timeout=60)
+            out.seek(0)
+            try:
+                return instance_names(json.loads(out.read().decode() or "{}")) if rc == 0 else set()
+            except ValueError:
+                return set()
+
+    def forward_adb(self, inst: Instance) -> None:
+        """Forward 127.0.0.1:host_port on the host to the instance's adb port (idempotent)."""
+        hp = inst.host_port(self.cfg.port_offset)
+        sock_path = os.path.join(self.cfg.run, "slirp.sock")
+
+        def call(req: dict) -> dict:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.connect(sock_path)
+                s.sendall(json.dumps(req).encode())
+                buf = b""
+                while True:
+                    buf += s.recv(65536)
+                    try:
+                        return json.loads(buf.decode())
+                    except ValueError:
+                        continue
+
+        entries = call({"execute": "list_hostfwd"}).get("return", {}).get("entries", [])
+        if any(e.get("host_port") == hp and e.get("guest_port") == inst.adb_port for e in entries):
+            return
+        if port_busy(hp):
+            raise Fatal("host port %d (adb forward for instance %d) is in use; choose another instance number"
+                        % (hp, inst.num))
+        out = call({"execute": "add_hostfwd", "arguments": {
+            "proto": "tcp", "host_addr": "127.0.0.1", "host_port": hp, "guest_port": inst.adb_port}})
+        if "error" in out:
+            say("warning: adb port forward for instance %d: %s" % (inst.num, out["error"]))
+
+
+# --------------------------------------------------- the holder (inside the sandbox) ----
+
+
+def run_holder(cfg: Config) -> None:
+    """Runs as (fake) root in the fresh namespaces: set up networking and mounts, then serve exec requests."""
+    os.makedirs(cfg.run, exist_ok=True)
+    state_etc = os.path.join(cfg.state, "etc")
+    os.makedirs(state_etc, exist_ok=True)
+    ip = lambda *a: run_tool("ip", *a)  # noqa: E731
+    ip("link", "set", "lo", "up")
+    for name, addr in (("cvd-ebr", "192.168.98.1/24"), ("cvd-wbr", "192.168.96.1/24")):
+        ip("link", "add", name, "type", "bridge")
+        ip("link", "set", "dev", name, "type", "bridge", "forward_delay", "0", "stp_state", "0")
+        ip("addr", "add", addr, "broadcast", "+", "dev", name)
+        ip("link", "set", "dev", name, "up")
+    with open("/proc/sys/net/ipv4/ip_forward", "w") as f:
+        f.write("1")
+    if shutil.which("nft"):
+        p = run_tool("nft", "-f", "-", check=False, stdin=(
+            "add table ip cvdnat\n"
+            "add chain ip cvdnat post { type nat hook postrouting priority 100 ; }\n"
+            'add rule ip cvdnat post oifname "tap0" masquerade\n'))
+        if p.returncode != 0:
+            say("warning: nft masquerade setup failed: %s" % p.stderr.strip())
+    if shutil.which("dnsmasq"):
+        for iface, addr, dhcp in (("cvd-ebr", "192.168.98.1", "192.168.98.10,192.168.98.200"),
+                                  ("cvd-wbr", "192.168.96.1", "192.168.96.10,192.168.96.200")):
+            # -d: do not drop privileges (setgroups is denied in this userns)
+            subprocess.Popen(
+                ["dnsmasq", "-d", "--port=0", "--strict-order", "--except-interface=lo", "--interface=" + iface,
+                 "--listen-address=" + addr, "--bind-interfaces", "--dhcp-range=" + dhcp,
+                 "--dhcp-option=option:dns-server,8.8.8.8", "--conf-file=",
+                 "--pid-file=%s/dnsmasq-%s.pid" % (cfg.run, iface),
+                 "--dhcp-leasefile=%s/dnsmasq-%s.leases" % (cfg.run, iface), "--dhcp-no-override"],
+                stdin=subprocess.DEVNULL, stdout=open("%s/dnsmasq-%s.log" % (cfg.logs, iface), "wb"),
+                stderr=subprocess.STDOUT)
+
+    # kvm/cvdnetwork/render -> gid 0 (our only mapped gid) so cvd's InGroup() passes and
+    # chown(..., "cvdnetwork") is a no-op; /dev/kvm still works through the kept real group.
+    with open("/etc/group") as f:
+        groups = [ln for ln in f.read().splitlines() if ln.split(":")[0] not in FAKE_GROUPS]
+    groups += ["%s:x:0:root" % g for g in FAKE_GROUPS]
+    with open("/etc/passwd") as f:
+        passwd = []
+        for ln in f.read().splitlines():
+            parts = ln.split(":")
+            if parts[0] == "root" and len(parts) >= 6:
+                parts[5] = os.environ.get("HOME", parts[5])
+            passwd.append(":".join(parts))
+    for name, lines in (("group", groups), ("passwd", passwd)):
+        path = os.path.join(state_etc, name)
+        with open(path, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        run_tool("mount", "--bind", path, "/etc/" + name)
+    resolv = os.path.realpath("/etc/resolv.conf")
+    run_tool("mount", "-t", "tmpfs", "-o", "mode=755", "tmpfs", "/run")
+    os.makedirs("/run/cuttlefish", exist_ok=True)
+    os.makedirs("/run/lock", exist_ok=True)
+    if resolv.startswith("/run/"):
+        os.makedirs(os.path.dirname(resolv), exist_ok=True)
+        with open(resolv, "w") as f:
+            f.write("nameserver 10.0.2.3\n")
+    run_tool("mount", "--bind", os.path.join(cfg.state, "tmp"), "/tmp")
+    run_tool("mount", "--bind", os.path.join(cfg.state, "vartmp"), "/var/tmp")
+    # The launcher gates qemu_cli on cuttlefish-common's capability_query.py; overlay a minimal one.
+    overlay = os.path.join(cfg.state, "overlay-usr-lib")
+    query = os.path.join(overlay, "cuttlefish-common/bin/capability_query.py")
+    os.makedirs(os.path.dirname(query), exist_ok=True)
+    with open(query, "w") as f:
+        f.write(CAPABILITY_QUERY % sys.executable)
+    os.chmod(query, 0o755)
+    run_tool("mount", "-t", "overlay", "overlay", "-o", "lowerdir=%s:/usr/lib" % overlay, "/usr/lib")
+
+    def has_tap0() -> bool:
+        with open("/proc/net/dev") as f:
+            return "tap0:" in f.read()
+
+    if not wait_for(has_tap0, 20):
+        say("warning: slirp4netns never attached tap0 (no outbound network)")
+    with open(os.path.join(cfg.run, "holder.id"), "w") as f:
+        f.write("%d %s\n" % (os.getpid(), proc_start(os.getpid())))
+    open(os.path.join(cfg.run, "ready"), "w").close()
+    serve_exec(os.path.join(cfg.run, "exec.sock"))
+
+
+def setup_instance_net(inst: Instance) -> None:
+    """Inside the sandbox: tap devices cvd expects for this instance (idempotent)."""
+
+    def exists(dev: str) -> bool:
+        with open("/proc/net/dev") as f:
+            return any(ln.split(":")[0].strip() == dev for ln in f if ":" in ln)
+
+    def tap(dev: str, master: str = "", addr: str = "") -> None:
+        if not exists(dev):
+            run_tool("ip", "tuntap", "add", "dev", dev, "mode", "tap", "vnet_hdr")
+        run_tool("ip", "link", "set", "dev", dev, "up")
+        if master:
+            run_tool("ip", "link", "set", dev, "master", master)
+        if addr and addr.split("/")[0] + "/" not in run_tool("ip", "-4", "-o", "addr", "show", "dev", dev).stdout:
+            run_tool("ip", "addr", "add", addr, "broadcast", "+", "dev", dev)
+
+    gw = inst.gateway
+    tap("cvd-etap-" + inst.tag, master="cvd-ebr")
+    tap("cvd-wtap-" + inst.tag, master="cvd-wbr")
+    tap("cvd-mtap-" + inst.tag, addr="192.168.97.%d/30" % gw)
+    tap("cvd-wifiap-" + inst.tag, addr="192.168.94.%d/30" % gw)
+
+
+def reap_sandbox(holder: int) -> int:
+    """Inside the sandbox: TERM then KILL everything but the holder and us; return what survives."""
+    ns = netns_of(holder)
+    if ns is None:
+        return 0
+    skip = (os.getpid(), holder)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in netns_members(ns, skip):
+            with contextlib.suppress(OSError):
+                os.kill(pid, sig)
+        wait_for(lambda: not netns_members(ns, skip), 3)
+    return min(len(netns_members(ns, skip)), 100)
+
+
+# ============================================================================ commands ====
+
+
+def cmd_create(sb: Sandbox, sub: str, args: List[str]) -> int:
+    cfg = sb.cfg
+    host_out = flag_value("host_path", args) or os.environ.get("ANDROID_HOST_OUT", "")
+    product_out = flag_value("product_path", args) or os.environ.get("ANDROID_PRODUCT_OUT", "")
+    sb.ensure()
+    nums, base, count = requested_instances(args)
+    extra: List[str] = []
+    if nums is None:
+        if base is None:
+            base = pick_base(count, cfg.base_instance, sb.fleet_instances(),
+                             lambda i: not cid_in_use(i) and not port_busy(i.host_port(cfg.port_offset)))
+            say("using instance number(s) starting at %d (override with --base_instance_num or "
+                "CVD_ROOTLESS_BASE_INSTANCE)" % base)
+            extra.append("--base_instance_num=%d" % base)
+        else:
+            for n in range(base, base + count):
+                if cid_in_use(Instance(n)):
+                    raise Fatal("instance %d: vsock CID %d is already in use on this host (CIDs are "
+                                "host-global); pick another --base_instance_num" % (n, n + 2))
+        nums = list(range(base, base + count))
+    instances = [Instance(n) for n in nums]
+    for inst in instances:
+        sb.run([sys.executable, "-I", SELF, "__inst-net", str(inst.num)])
+        sb.forward_adb(inst)
+    extra += default_flags(sub, args, cfg, dict(os.environ))
+    rc = sb.run([cfg.cvd, sub, *extra, *args], sb.env(host_out, product_out))
+    if rc == 0:
+        adb = shutil.which("adb")
+        for inst in instances:
+            serial = "127.0.0.1:%d" % inst.host_port(cfg.port_offset)
+            if adb:
+                run_tool(adb, "connect", serial, check=False)
+                say("instance %d: adb serial %s" % (inst.num, serial))
+            else:
+                say("instance %d: adb serial %s (adb not found in PATH: run `adb connect %s` yourself)"
+                    % (inst.num, serial, serial))
+    return rc
+
+
+def cmd_stop_reset(sb: Sandbox, sub: str, args: List[str]) -> int:
+    if sb.holder_pid() is None:
+        say("sandbox is not running; nothing to %s" % sub)
+        return 0
+    rc = sb.run([sb.cfg.cvd, sub, *args])
+    # `stop` with arguments targets a subset (group/instance): keep the sandbox for the rest.
+    if sub == "reset" or not args:
+        if rc == 0 or not sb.fleet_instances():  # failed only because nothing was left to stop
+            sb.teardown()
+    return rc
+
+
+def cmd_rm(sb: Sandbox, args: List[str]) -> int:
+    if sb.holder_pid() is None:
+        say("sandbox is not running; nothing to remove")
+        return 0
+    rc = sb.run([sb.cfg.cvd, *args])
+    if rc == 0 and not sb.fleet_instances():
+        say("no instance groups left: removing sandbox state (%s)" % os.path.join(sb.cfg.state, "vartmp"))
+        sb.teardown(purge=True)
+    return rc
+
+
+def main(argv: List[str]) -> int:
+    cfg = Config.from_env()
+    sub, args = (argv[0] if argv else ""), argv[1:]
+
+    # internal entry points (run inside the sandbox / the nix view)
+    if sub == "__nix-view":
+        build_nix_view(args[0], args[1], args[2], args[3], args[4:])
+    if sub == "__holder":
+        run_holder(cfg)
+        return 0
+    if sub == "__inst-net":
+        setup_instance_net(Instance(int(args[0])))
+        return 0
+    if sub == "__reap":
+        return reap_sandbox(int(args[0]))
+
+    if uses_nix_store(cfg):
+        if not os.path.isdir(NIX_STORE):
+            enter_nix_view(cfg, argv)
+        elif os.geteuid() != 0 and not os.environ.get("CVD_ROOTLESS_ESCAPED") and not can_make_userns():
+            leave_nix_chroot(cfg, argv)
+
+    sb = Sandbox(cfg)
+    if sub == "rootless-shell":
+        sb.ensure()
+        return sb.run(args or [os.environ.get("SHELL", "/bin/sh")])
+    if sub in ("create", "start"):
+        return cmd_create(sb, sub, args)
+    if sub in ("stop", "reset"):
+        return cmd_stop_reset(sb, sub, args)
+    if sub in ("rm", "remove"):
+        return cmd_rm(sb, argv)
+    sb.ensure()
+    return sb.run([cfg.cvd, *argv])
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Fatal as e:
+        say("error: %s" % e)
+        sys.exit(1)
