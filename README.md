@@ -21,6 +21,8 @@ export CVD_ROOTLESS_CFBASE=/path/to/extracted/cuttlefish-base-deb
 ./cvd-rootless stop
 ```
 
+The nix package also handles hosts whose nix store is a chroot store (`store = local?root=...`).
+
 Every `cvd` subcommand works as usual. A free instance number and sensible launch flags
 (`--cpus`, `--memory_mb`, ...) are filled in unless you pass your own.
 
@@ -36,6 +38,6 @@ Environment variables:
 - `CVD_ROOTLESS_CPUS`, `CVD_ROOTLESS_MEMORY_MB`: default `--cpus` and `--memory_mb` (4, 4096)
 - `CVD_ROOTLESS_BASE_INSTANCE`: first instance number to try
 - `CVD_ROOTLESS_HOST_PORT_OFFSET`: host adb port offset (default 10000)
-- `CVD_ROOTLESS_QEMU_LIBS`, `CVD_ROOTLESS_NIX_ROOT`: extra qemu libs; physical root of a chroot-style nix store
+- `CVD_ROOTLESS_QEMU_LIBS`: extra qemu libs
 
 Tests: `python3 -m unittest`

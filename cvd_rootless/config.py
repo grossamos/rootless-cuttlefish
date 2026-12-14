@@ -11,7 +11,6 @@ ADB_BASE_PORT = 6520
 MAX_INSTANCE = 63  # the per-instance /30 tap networks (gateway 4N-3) only fit in 192.168.9x.0/24 up to N=63
 SANDBOX_GATEWAY_BASE = 4
 FAKE_GROUPS = ("kvm", "cvdnetwork", "render")
-NIX_STORE = "/nix/store"
 
 
 class Fatal(Exception):
@@ -49,7 +48,6 @@ class Config:
     cfbase: str
     qemu_libs: str
     state: str
-    nix_root: str
     base_instance: int
     cpus: int
     memory_mb: int
@@ -72,7 +70,6 @@ class Config:
             cfbase=env.get("CVD_ROOTLESS_CFBASE", ""),
             qemu_libs=env.get("CVD_ROOTLESS_QEMU_LIBS", ""),
             state=os.path.abspath(state),
-            nix_root=env.get("CVD_ROOTLESS_NIX_ROOT", ""),
             base_instance=_env_int(env, "CVD_ROOTLESS_BASE_INSTANCE", (29 + uid % 1000) % MAX_INSTANCE + 1),
             cpus=_env_int(env, "CVD_ROOTLESS_CPUS", 4),
             memory_mb=_env_int(env, "CVD_ROOTLESS_MEMORY_MB", 4096),

@@ -13,7 +13,7 @@ import tempfile
 from typing import Dict, List, Optional, Sequence, Set
 
 from .args import instance_names
-from .config import NIX_STORE, SELF, Config, Fatal, Instance, say
+from .config import SELF, Config, Fatal, Instance, say
 from .execproxy import sandbox_run
 from .procs import netns_of, port_busy, proc_start, run_tool, wait_for
 
@@ -50,8 +50,6 @@ class Sandbox:
                         "(the directory that contains usr/lib/cuttlefish-common/bin/cvd)")
         if not os.access(cfg.cvd, os.X_OK):
             raise Fatal("real cvd not found at %s (check CVD_ROOTLESS_CFBASE)" % cfg.cvd)
-        if cfg.cfbase.startswith(NIX_STORE + "/") and not os.path.isdir(NIX_STORE):
-            raise Fatal("%s is not visible" % NIX_STORE)
         for tool in ("unshare", "setsid", "mount", "ip", "slirp4netns"):
             if not shutil.which(tool):
                 raise Fatal("required tool not found on PATH: %s" % tool)

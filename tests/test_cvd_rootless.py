@@ -1,12 +1,18 @@
+import importlib.util
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from cvd_rootless import args as a  # noqa: E402
 from cvd_rootless.config import Config, Fatal, Instance  # noqa: E402
-from cvd_rootless.nixstore import parse_nix_conf_root  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location(
+    "chroot_launcher", os.path.join(os.path.dirname(__file__), "..", "pkgs", "chroot-launcher.py"))
+launcher = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(launcher)
 
 
 def cfg(**kw):
@@ -150,18 +156,20 @@ class InstanceNetworking(unittest.TestCase):
         self.assertEqual(Instance(63).gateway, 249)
 
 
-class NixConf(unittest.TestCase):
-    def test_root(self):
-        self.assertEqual(parse_nix_conf_root("a = b\nstore = local?root=/r/x&foo=1\n"), "/r/x")
-        self.assertEqual(parse_nix_conf_root("experimental-features = nix-command\nstore = local?root=/raid/n"), "/raid/n")
-        self.assertEqual(parse_nix_conf_root("  store=local?root=/r;x"), "/r")
+class ChrootLauncher(unittest.TestCase):
+    def root(self, nix_config, me="/nix/store/x/bin/cvd"):
+        env = {"NIX_CONFIG": nix_config, "HOME": "/nonexistent", "XDG_CONFIG_HOME": "/nonexistent"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(launcher, "ME", me), \
+                mock.patch("builtins.open", side_effect=OSError):
+            return launcher.physical_root()
+
+    def test_root_from_nix_config(self):
+        self.assertEqual(self.root("a = b\nstore = local?root=/r/x&foo=1\n"), "/r/x")
+        self.assertEqual(self.root("  store=local?root=/r;x"), "/r")
 
     def test_no_root(self):
-        self.assertIsNone(parse_nix_conf_root("experimental-features = flakes"))
-        self.assertIsNone(parse_nix_conf_root("store = daemon"))
-        self.assertIsNone(parse_nix_conf_root("# store = local?root=/r"))
-        self.assertIsNone(parse_nix_conf_root(""))
+        for text in ("experimental-features = flakes", "store = daemon", "# store = local?root=/r", ""):
+            self.assertIsNone(self.root(text))
 
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_root_from_physical_path(self):
+        self.assertEqual(self.root("", "/raid/n/root/nix/store/x/bin/cvd"), "/raid/n/root")
